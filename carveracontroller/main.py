@@ -1778,7 +1778,30 @@ class MakeraConfigPanel(SettingsWithSidebar):
     def create_json_panel(self, title, config, filename=None, data=None):
         panel = super().create_json_panel(title, config, filename, data)
         panel.__class__ = DeferredSettingsPanel
+        items = {w.key: w for w in panel.children if isinstance(w, SettingItem)}
+        if "local_upload_api" in items:
+            self._bind_api_settings(items)
         return panel
+
+    @staticmethod
+    def _bind_api_settings(items):
+        # Apply is deferred, so follow widget values even when edits are discarded.
+        api = items["local_upload_api"]
+        network = items["upload_api_lan"]
+
+        def refresh(*_args):
+            enabled = api.value == "1"
+            remote = enabled and network.value == "1"
+            for key, item in items.items():
+                if item is api:
+                    continue
+                available = remote if key in ("api_discover", "upload_api_peer") else enabled
+                item.disabled = not available
+                item.opacity = 1 if available else 0.5
+
+        api.bind(value=refresh)
+        network.bind(value=refresh)
+        refresh()
 
     def on_config_change(self, config, section, key, value):
         app = App.get_running_app()
@@ -9729,13 +9752,16 @@ class MakeraApp(App):
                     Clock.schedule_once,
                     lambda folder: not demo_is_active() and is_gcode_machine_dir(folder),
                     upload_enabled=Config.getboolean("carvera", "api_upload_and_select"),
+                    discover=Config.getboolean("carvera", "api_discover"),
                     trusted_ipv4=Config.get("carvera", "upload_api_peer")
                     if Config.getboolean("carvera", "upload_api_lan")
                     else None,
                 )
+                if self.upload_api.discovery_error:
+                    self.root.show_message_popup(tr._("API running, but discovery could not start. Check UDP 8767."), False)
             except (OSError, ValueError):
                 logger.exception("Could not start the local upload API")
-                self.root.show_message_popup(tr._("Check the Trusted IPv4 list and port 8766 in API settings."), False)
+                self.root.show_message_popup(tr._("Check the Allowed IP addresses list and port 8766 in API settings."), False)
 
         # Workaround for Android blank screen issue
         # https://github.com/kivy/python-for-android/issues/2720

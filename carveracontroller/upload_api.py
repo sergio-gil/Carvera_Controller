@@ -4,13 +4,17 @@ import json
 import logging
 import re
 import secrets
+import socket
 import threading
+import time
 from concurrent.futures import Future, TimeoutError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
 from pathlib import Path
 
 PORT = 8766
+GROUP = "239.255.87.67"
+DISCOVERY_PORT = 8767
 MAX_BODY = 2 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
@@ -30,7 +34,7 @@ class UploadServer(ThreadingHTTPServer):
 
 
 class UploadAPI:
-    def __init__(self, app, schedule, allowed, port=PORT, trusted_ipv4=None, upload_enabled=True):
+    def __init__(self, app, schedule, allowed, port=PORT, trusted_ipv4=None, upload_enabled=True, discover=False):
         self.app = app
         self.upload_enabled = upload_enabled
         self.schedule = schedule
@@ -41,16 +45,70 @@ class UploadAPI:
         address = "127.0.0.1" if trusted_ipv4 is None else "0.0.0.0"
         self.server = UploadServer((address, port), Handler)
         self.server.api = self
+        self.instance = secrets.token_hex(16)
+        self.discovery_error = False
+        self.discovery_socket = None
+        if discover and trusted_ipv4 is not None:
+            try:
+                self.start_discovery()
+            except OSError:
+                self.discovery_error = True
+                logger.exception("Could not start multicast discovery")
         threading.Thread(target=self.server.serve_forever, args=(0.1,), daemon=True).start()
+
+    def start_discovery(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("", DISCOVERY_PORT))
+            membership = socket.inet_aton(GROUP) + socket.inet_aton("0.0.0.0")
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
+            sock.settimeout(0.5)
+            self.discovery_socket = sock
+            threading.Thread(target=self.listen, args=(sock,), daemon=True).start()
+        except OSError:
+            sock.close()
+            raise
+
+    def discovery_reply(self, packet, peer):
+        if self.closed or (self.peers and peer not in self.peers):
+            return None
+        match = re.fullmatch(rb"CAM-WORKSHOP/1 DISCOVER ([0-9a-f]{32})", packet)
+        if not match:
+            return None
+        return json.dumps({
+            "service": "carvera-upload", "version": 1, "nonce": match[1].decode("ascii"),
+            "name": socket.gethostname()[:63], "instance": self.instance, "port": self.server.server_port,
+        }).encode()
+
+    def listen(self, sock):
+        next_reply = 0.0
+        while not self.closed:
+            try:
+                packet, addr = sock.recvfrom(128)
+                if time.monotonic() < next_reply:
+                    continue
+                reply = self.discovery_reply(packet, addr[0])
+                if reply:
+                    next_reply = time.monotonic() + 0.05
+                    sock.sendto(reply, addr)
+            except socket.timeout:
+                continue
+            except OSError:
+                if not self.closed:
+                    logger.warning("Discovery socket error", exc_info=True)
+                    time.sleep(0.5)
 
     def close(self):
         self.closed = True
+        if self.discovery_socket is not None:
+            self.discovery_socket.close()
         self.server.shutdown()
         self.server.server_close()
 
     def submit(self, name, code):
         if not self.upload_enabled:
-            return 403, {"error": "Upload and Select is disabled in Settings > API > Operations."}
+            return 403, {"error": "Upload and select G-code is disabled in Settings > API > Permissions."}
         if not self.busy.acquire(blocking=False):
             return 409, {"error": "Another API upload is pending."}
         result = Future()
@@ -77,7 +135,7 @@ class UploadAPI:
                 return
             try:
                 if not self.upload_enabled:
-                    result.set_result((403, {"error": "Upload and Select is disabled in Settings > API > Operations."}))
+                    result.set_result((403, {"error": "Upload and select G-code is disabled in Settings > API > Permissions."}))
                     return
                 root = self.app.root
                 if (
@@ -145,13 +203,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/api/health":
             return self.reply(404, {"error": "Unknown endpoint."})
         operations = ["upload-and-select"] if self.server.api.upload_enabled else []
-        self.reply(200, {"service": "carvera-upload", "version": 1, "operations": operations})
+        self.reply(200, {"service": "carvera-upload", "version": 1, "operations": operations,
+                         "instance": self.server.api.instance})
 
     def do_POST(self):
         if not self.authorized():
             return self.reply(403, {"error": "Access denied."})
         if self.path != "/api/upload-and-select":
             return self.reply(404, {"error": "Unknown endpoint."})
+        if self.headers.get("X-Controller-Instance", self.server.api.instance) != self.server.api.instance:
+            return self.reply(409, {"error": "Controller changed. Discover and select it again."})
         if self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers:
             return self.reply(415, {"error": "Send JSON with Content-Length."})
         try:

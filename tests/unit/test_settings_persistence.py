@@ -16,6 +16,7 @@ type, register it in CASES.
 """
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -138,6 +139,44 @@ def test_pendant_spinner_change_propagates():
         "Pendant change did not reach widget.value — would silently drop user selections on restart."
     )
     assert config.get("test", "key") == "None", "Config write must remain deferred"
+
+
+def test_api_dependencies_follow_pending_values_and_preserve_network_settings():
+    settings = MakeraConfigPanel()
+    config = ConfigParser()
+    config.add_section("carvera")
+    source = Path(__file__).parents[2] / "carveracontroller" / "controller_config.json"
+    rows = [row for row in json.loads(source.read_bytes()) if row.pop("panel", None) == "API"]
+    for row in rows:
+        if "default" in row:
+            config.set("carvera", row["key"], row.pop("default"))
+    panel = settings.create_json_panel("API", config, data=json.dumps(rows))
+    panel.settings = Mock()  # No application or Apply button in this test.
+    items = {w.key: w for w in panel.children if isinstance(w, SettingItem)}
+    api = items["local_upload_api"]
+    network = items["upload_api_lan"]
+    discover = items["api_discover"]
+    addresses = items["upload_api_peer"]
+    permission = items["api_upload_and_select"]
+
+    assert not api.disabled
+    assert all(w.disabled for w in (network, discover, addresses, permission))
+    api.value = "1"
+    assert not network.disabled and not permission.disabled
+    assert discover.disabled and addresses.disabled
+    network.value = "1"
+    assert not discover.disabled and not addresses.disabled
+    discover.value = "1"
+    addresses.value = "192.168.1.5"
+    network.value = "0"
+    assert discover.disabled and addresses.disabled and not permission.disabled
+    network.value = "1"
+    api.value = "0"
+    assert all(w.disabled for w in (network, discover, addresses, permission))
+    api.value = "1"
+    assert not discover.disabled and not addresses.disabled
+    assert discover.value == "1" and addresses.value == "192.168.1.5"
+    assert config.get("carvera", "upload_api_peer") == ""
 
 
 def test_settings_page_switch_resets_shared_scroll_view_to_top():

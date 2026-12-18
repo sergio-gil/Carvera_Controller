@@ -1,7 +1,9 @@
 """Loopback tests without Kivy or a connected machine."""
 
 import json
+import socket
 import tempfile
+import threading
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
@@ -86,6 +88,48 @@ class UploadTests(unittest.TestCase):
         self.root.uploadLocalFile.side_effect = lambda *a, **kw: kw["on_failure"]()
         self.assertEqual(self.post()[0], 502)
         self.root.select_file.assert_not_called()
+
+    def test_discovery_packet(self):
+        self.assertIsNone(self.api.discovery_socket)
+        self.api.peers = trusted_addresses("192.168.1.4")
+        probe = b"CAM-WORKSHOP/1 DISCOVER " + b"a" * 32
+        self.assertIsNone(self.api.discovery_reply(probe, "192.168.1.5"))
+        for invalid in (b"", probe[:-1], probe + b"\n", b"OTHER " + probe):
+            self.assertIsNone(self.api.discovery_reply(invalid, "192.168.1.4"))
+        self.api.upload_enabled = False
+        reply = json.loads(self.api.discovery_reply(probe, "192.168.1.4"))
+        self.assertEqual(reply["nonce"], "a" * 32)
+        self.assertEqual(reply["instance"], self.api.instance)
+        self.assertEqual(reply["port"], self.port)
+        self.root.uploadLocalFile.assert_not_called()
+
+    def test_discovery_requires_lan(self):
+        api = UploadAPI(self.app, Mock(), bool, port=0, discover=True)
+        self.addCleanup(api.close)
+        self.assertIsNone(api.discovery_socket)
+
+    def test_udp_reply_to_sender(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver, socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM
+        ) as sender:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(0.1)
+            sender.settimeout(2)
+            worker = threading.Thread(target=self.api.listen, args=(receiver,), daemon=True)
+            worker.start()
+            try:
+                sender.sendto(b"CAM-WORKSHOP/1 DISCOVER " + b"f" * 32, receiver.getsockname())
+                packet, addr = sender.recvfrom(1024)
+                self.assertEqual(addr, receiver.getsockname())
+                self.assertEqual(json.loads(packet)["instance"], self.api.instance)
+            finally:
+                self.api.closed = True
+                worker.join(1)
+            self.assertFalse(worker.is_alive())
+
+    def test_wrong_instance_rejected(self):
+        self.assertEqual(self.post(**{"X-Controller-Instance": "stale"})[0], 409)
+        self.root.uploadLocalFile.assert_not_called()
 
     def test_busy(self):
         self.app.state = "Run"
