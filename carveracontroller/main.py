@@ -179,6 +179,7 @@ from carveracontroller.ui.config_run import CoordPopup
 from carveracontroller.ui.file_browser import FileBrowserPopup
 from carveracontroller.ui.file_browser.sources import (
     LOCATION_DEVICE,
+    is_gcode_machine_dir,
     is_job_file,
     is_machine_video_path,
     listing_has_directory,
@@ -6561,7 +6562,7 @@ class Makera(RelativeLayout):
         if path:
             self._remove_path_quietly(path)
 
-    def uploadLocalFile(self, filepath, callback=None, firmware=None):
+    def uploadLocalFile(self, filepath, callback=None, firmware=None, on_failure=None):
         if firmware is None:
             firmware = bool(self.file_popup.firmware_mode)
         self._uploading_firmware = bool(firmware)
@@ -6572,10 +6573,10 @@ class Makera(RelativeLayout):
             qlzfilename = self.compress_file(filepath)
             if qlzfilename:
                 self.uploading_file = qlzfilename
-        threading.Thread(target=self.doUpload, args=(callback,)).start()
+        threading.Thread(target=self.doUpload, args=(callback, on_failure)).start()
 
     # -----------------------------------------------------------------------
-    def doUpload(self, callback):
+    def doUpload(self, callback, on_failure=None):
         firmware = bool(self._uploading_firmware)
         upload_result = None
         local_path = self.uploading_file
@@ -6593,6 +6594,8 @@ class Makera(RelativeLayout):
             self._cleanup_firmware_temp(success=False)
             self._uploading_firmware = False
             self._fail_batch_transfer()
+            if on_failure:
+                on_failure()
             return
         remotename = os.path.join(self.file_popup.machine_dir, os.path.basename(os.path.normpath(self.uploading_file)))
         if firmware:
@@ -6705,6 +6708,8 @@ class Makera(RelativeLayout):
                 self.decomptime = time.time()
 
         self.controller.sendNUM = 0
+        if not upload_result and on_failure:
+            on_failure()
         if upload_result and callback:  # Only run callback if upload succeeded
             if self.uploading_file.endswith(".lz"):
                 # Schedule callback to run after decompression completes
@@ -9665,6 +9670,8 @@ class MakeraApp(App):
     safe_area_padding = ListProperty([0, 0, 0, 0])
 
     def on_stop(self):
+        if getattr(self, "upload_api", None):
+            self.upload_api.close()
         # Cancel any ongoing reconnection attempts to prevent hanging
         if hasattr(self.root, "controller") and self.root.controller:
             self.root.controller.cancel_reconnection()
@@ -9689,6 +9696,17 @@ class MakeraApp(App):
         return Makera(ctl_version=__version__)
 
     def on_start(self):
+        if kivy_platform not in ("android", "ios") and Config.getboolean("carvera", "local_upload_api"):
+            from carveracontroller.upload_api import UploadAPI
+
+            try:
+                self.upload_api = UploadAPI(
+                    self, Clock.schedule_once, lambda folder: not demo_is_active() and is_gcode_machine_dir(folder)
+                )
+            except OSError:
+                logger.exception("Could not start the local upload API")
+                self.root.show_message_popup(tr._("Could not start the local upload API. Check port 8766."), False)
+
         # Workaround for Android blank screen issue
         # https://github.com/kivy/python-for-android/issues/2720
         viewport_update_count = 0

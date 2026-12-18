@@ -1,6 +1,14 @@
 [
     {
         "type": "bool",
+        "title": "Local upload API",
+        "desc": "Allow local clients to upload and select NC jobs on port 8766. Desktop only. Restart after changing.",
+        "section": "carvera",
+        "key": "local_upload_api",
+        "default": "0"
+    },
+    {
+        "type": "bool",
         "title": "Override UI Window Density",
         "desc": "Should the OS DPI settings be overridden?",
         "section": "carvera",
