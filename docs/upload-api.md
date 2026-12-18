@@ -1,6 +1,6 @@
-# Local upload API
+# API
 
-The desktop controller can accept NC jobs from trusted local programs. It has no endpoint for starting jobs, sending commands or updating firmware. It is off by default.
+The desktop controller can accept NC jobs from local programs or LAN clients. It has no endpoint for starting jobs, sending commands or updating firmware. It is off by default.
 
 ## macOS setup
 
@@ -17,25 +17,26 @@ Follow the [development prerequisites and packaging guide](../README.md) on the 
 poetry run python scripts/build.py --os macos --version 2.3.0
 ```
 
-Keep the original app as a backup. Launch the patched app, enable **Local upload API** in the **Controller** settings, apply, quit and reopen. Disable it the same way. Upgrading to a stock build will remove this feature until included upstream.
+Keep the original app as a backup. In **Settings → API** enable **API**. For a Windows CAM Workshop server, enable **Allow LAN connections** and add its IPv4 address under **Trusted IPv4**. Separate addresses with commas, for example `192.168.1.5, 192.168.1.6`. Existing single addresses still work. Malformed entries prevent API startup. Apply, quit and reopen the controller. Network and master switch changes require a restart. Under **Operations**, **Upload and Select** is checked by default. Click Apply to change this permission immediately for new requests. A transfer already in progress will finish. Upgrading to a stock build will remove this feature until included upstream.
+
+For example, if the Mac is 192.168.1.25, run `python workshop.py --lan 192.168.1.25` on Windows. The command prints the trusted Windows address and the URL to open on the Mac. The browser talks to Windows on TCP 8765. Windows sends jobs to the controller on TCP 8766.
 
 ## Client contract
 
-The server listens only on 127.0.0.1:8766. Each launch creates a random token in `~/.carvera-controller/upload.token` with owner-only permissions on macOS. Use a same-account client, keep the token out of browser scripts and logs, and do not forward this port. Requests with an Origin header are rejected. Only run trusted local software while enabled.
+Local mode listens on 127.0.0.1:8766. LAN mode listens on all IPv4 interfaces and accepts listed source addresses. **Leaving Trusted IPv4 blank permits any reachable IPv4 client to upload and select jobs**, including via other connected networks. The list is ignored when LAN mode is off. Use the numeric address in the Host header. Direct browser requests with Origin or Sec-Fetch-Site are rejected.
+
+There is no API key or encryption. IP filtering does not authenticate users or protect against network tampering. Use only a trusted LAN and trusted computers. Never forward either port. The example below runs on the trusted server with the Mac's example IP. Use 127.0.0.1 in local mode.
 
 ```python
-import json
 from http.client import HTTPConnection
-from pathlib import Path
 
-token = (Path.home() / ".carvera-controller/upload.token").read_text().strip()
-headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
-client = HTTPConnection("127.0.0.1", 8766, timeout=100)
+headers = {"Content-Type": "application/json"}
+client = HTTPConnection("192.168.1.25", 8766, timeout=100)
 client.request("GET", "/api/health", headers=headers)
 print(client.getresponse().read().decode())
 ```
 
-Health confirms API availability only. For an upload, use the same headers and send **POST /api/upload-and-select** with a UTF-8 JSON body up to 2 MiB. For example, a file with no motion commands is
+Health reports enabled operations in the `operations` array. Disabling **Upload and Select** removes `upload-and-select` from this array and prevents new transfers. Machine readiness is checked separately. For an upload, use the same headers and send **POST /api/upload-and-select** with a UTF-8 JSON body up to 2 MiB. For example, a file with no motion commands is
 
 ```json
 {"filename":"Check.nc","gcode":"(API transfer check)\nM2\n"}
@@ -48,7 +49,7 @@ Supply only these two fields. Use 1–48 ASCII letters, digits, underscores or h
 | 200 | The controller selected the remote file. The viewer may still be loading. |
 | 202 | Still unconfirmed after 90 seconds. Check the controller. Further API uploads remain blocked until completion or restart. |
 | 400, 413, 415 | Invalid job, size or content type. |
-| 403 | Wrong host, token or browser origin. |
+| 403 | Operation disabled, wrong host or direct browser request. |
 | 409 | Busy, disconnected, wrong folder, demo mode or modal open. |
 | 500, 502, 503 | Dispatch, selection or transfer failed. Inspect the controller before retrying. |
 

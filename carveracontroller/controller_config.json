@@ -1,11 +1,44 @@
 [
     {
         "type": "bool",
-        "title": "Local upload API",
-        "desc": "Allow local clients to upload and select NC jobs on port 8766. Desktop only. Restart after changing.",
+        "title": "API",
+        "panel": "API",
+        "desc": "Enable the desktop API on port 8766. Restart after changing.",
         "section": "carvera",
         "key": "local_upload_api",
         "default": "0"
+    },
+    {
+        "type": "bool",
+        "title": "Allow LAN connections",
+        "panel": "API",
+        "desc": "Listen on all IPv4 interfaces. No password or encryption. Requires API and restart.",
+        "section": "carvera",
+        "key": "upload_api_lan",
+        "default": "0"
+    },
+    {
+        "type": "string",
+        "title": "Trusted IPv4",
+        "panel": "API",
+        "desc": "Comma-separated addresses, e.g. 192.168.1.5, 192.168.1.6. Empty allows any client in LAN mode. Restart after changing.",
+        "section": "carvera",
+        "key": "upload_api_peer",
+        "default": ""
+    },
+    {
+        "type": "title",
+        "title": "Operations",
+        "panel": "API"
+    },
+    {
+        "type": "api_operation",
+        "title": "Upload and Select",
+        "panel": "API",
+        "desc": "Upload an NC file and select it without starting the job.",
+        "section": "carvera",
+        "key": "api_upload_and_select",
+        "default": "1"
     },
     {
         "type": "bool",

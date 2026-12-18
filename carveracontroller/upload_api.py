@@ -4,50 +4,53 @@ import json
 import logging
 import re
 import secrets
-import tempfile
 import threading
 from concurrent.futures import Future, TimeoutError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
 from pathlib import Path
 
 PORT = 8766
-TOKEN_PATH = Path.home() / ".carvera-controller" / "upload.token"
 MAX_BODY = 2 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
 
+def trusted_addresses(value):
+    """None means local mode. Only an explicitly blank LAN list permits all clients."""
+    if value is None:
+        return frozenset({"127.0.0.1"})
+    if not value.strip():
+        return frozenset()
+    return frozenset(str(IPv4Address(item.strip())) for item in value.split(","))
+
+
+class UploadServer(ThreadingHTTPServer):
+    def verify_request(self, request, client_address):
+        return not self.api.peers or client_address[0] in self.api.peers
+
+
 class UploadAPI:
-    def __init__(self, app, schedule, allowed, port=PORT, token_path=TOKEN_PATH):
+    def __init__(self, app, schedule, allowed, port=PORT, trusted_ipv4=None, upload_enabled=True):
         self.app = app
+        self.upload_enabled = upload_enabled
         self.schedule = schedule
         self.allowed = allowed
         self.busy = threading.Lock()
         self.closed = False
-        self.token = secrets.token_hex(32)
-        self.token_path = token_path
-        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.peers = trusted_addresses(trusted_ipv4)
+        address = "127.0.0.1" if trusted_ipv4 is None else "0.0.0.0"
+        self.server = UploadServer((address, port), Handler)
         self.server.api = self
-        try:
-            token_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=token_path.parent, delete=False) as f:
-                f.write(self.token.encode("ascii"))
-            Path(f.name).replace(token_path)
-        except OSError:
-            self.server.server_close()
-            raise
         threading.Thread(target=self.server.serve_forever, args=(0.1,), daemon=True).start()
 
     def close(self):
         self.closed = True
         self.server.shutdown()
         self.server.server_close()
-        try:
-            if self.token_path.read_text() == self.token:
-                self.token_path.unlink()
-        except OSError:
-            logger.warning("Could not remove upload API token")
 
     def submit(self, name, code):
+        if not self.upload_enabled:
+            return 403, {"error": "Upload and Select is disabled in Settings > API > Operations."}
         if not self.busy.acquire(blocking=False):
             return 409, {"error": "Another API upload is pending."}
         result = Future()
@@ -73,6 +76,9 @@ class UploadAPI:
             if not result.set_running_or_notify_cancel():
                 return
             try:
+                if not self.upload_enabled:
+                    result.set_result((403, {"error": "Upload and Select is disabled in Settings > API > Operations."}))
+                    return
                 root = self.app.root
                 if (
                     self.closed
@@ -127,11 +133,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def authorized(self):
-        expected = "Bearer " + self.server.api.token
         return (
-            self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+            self.headers.get("Host") == "%s:%d" % self.connection.getsockname()[:2]
             and "Origin" not in self.headers
-            and secrets.compare_digest(self.headers.get("Authorization", "").encode(), expected.encode())
+            and "Sec-Fetch-Site" not in self.headers
         )
 
     def do_GET(self):
@@ -139,7 +144,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {"error": "Access denied."})
         if self.path != "/api/health":
             return self.reply(404, {"error": "Unknown endpoint."})
-        self.reply(200, {"service": "carvera-upload", "version": 1})
+        operations = ["upload-and-select"] if self.server.api.upload_enabled else []
+        self.reply(200, {"service": "carvera-upload", "version": 1, "operations": operations})
 
     def do_POST(self):
         if not self.authorized():

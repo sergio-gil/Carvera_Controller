@@ -110,6 +110,7 @@ from kivy.properties import (
 from kivy.uix.behaviors import ButtonBehavior, FocusBehavior
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
+from kivy.uix.checkbox import CheckBox
 from kivy.uix.dropdown import DropDown
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.image import Image
@@ -1745,10 +1746,23 @@ class SetRotationPopup(ModalView):
         self.ids.txt_rotation.text = f"{rotation_angle:.3f}"
 
 
+class SettingApiOperation(SettingItem):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        check = CheckBox(active=self.value == "1")
+        self.add_widget(check)
+        self.bind(value=lambda _, value: setattr(check, "active", value == "1"))
+        check.bind(active=self._set_checked)
+
+    def _set_checked(self, _check, active):
+        self.value = "1" if active else "0"
+
+
 class MakeraConfigPanel(SettingsWithSidebar):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.register_type("pendant", SettingPendantSelector)
+        self.register_type("api_operation", SettingApiOperation)
         self.register_type("gcodesnippet", custom_widgets.SettingGCodeSnippet)
         self.register_type("colorpicker", custom_widgets.SettingColorPicker)
         self.register_type("gamepad_bindings", SettingGamepadBindings)
@@ -3094,6 +3108,7 @@ class Makera(RelativeLayout):
         with open(config_def_file) as file:
             controller_config_definition = json.load(file)
         controller_config = []
+        api_config = []
 
         # Set default controller config values
         for setting in controller_config_definition:
@@ -3106,9 +3121,14 @@ class Makera(RelativeLayout):
                     if str(stored).lower() == "true":
                         Config.set(setting["section"], setting["key"], "1")
                 setting.pop("default", None)
-            controller_config.append(setting)
+            if setting.pop("panel", None) == "API":
+                api_config.append(setting)
+            else:
+                controller_config.append(setting)
 
         self.config_popup.settings_panel.add_json_panel(tr._("Controller"), Config, data=json.dumps(controller_config))
+        if kivy_platform not in ("android", "ios"):
+            self.config_popup.settings_panel.add_json_panel(tr._("API"), Config, data=json.dumps(api_config))
 
         self._update_macro_button_text()
 
@@ -8553,6 +8573,10 @@ class Makera(RelativeLayout):
         self.message_popup.open()
 
     def apply_controller_setting_changes(self):
+        api = getattr(App.get_running_app(), "upload_api", None)
+        if api and "api_upload_and_select" in self.controller_setting_change_list:
+            api.upload_enabled = Config.getboolean("carvera", "api_upload_and_select")
+
         if self.controller_setting_change_list.get("ui_density_override") or self.controller_setting_change_list.get(
             "ui_density"
         ):
@@ -9701,11 +9725,17 @@ class MakeraApp(App):
 
             try:
                 self.upload_api = UploadAPI(
-                    self, Clock.schedule_once, lambda folder: not demo_is_active() and is_gcode_machine_dir(folder)
+                    self,
+                    Clock.schedule_once,
+                    lambda folder: not demo_is_active() and is_gcode_machine_dir(folder),
+                    upload_enabled=Config.getboolean("carvera", "api_upload_and_select"),
+                    trusted_ipv4=Config.get("carvera", "upload_api_peer")
+                    if Config.getboolean("carvera", "upload_api_lan")
+                    else None,
                 )
-            except OSError:
+            except (OSError, ValueError):
                 logger.exception("Could not start the local upload API")
-                self.root.show_message_popup(tr._("Could not start the local upload API. Check port 8766."), False)
+                self.root.show_message_popup(tr._("Check the Trusted IPv4 list and port 8766 in API settings."), False)
 
         # Workaround for Android blank screen issue
         # https://github.com/kivy/python-for-android/issues/2720
